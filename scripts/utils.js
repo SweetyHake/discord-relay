@@ -9,9 +9,20 @@ export const getSettings = (key, deepClone = true) =>
     : game.settings.get(MODULE_ID, key);
 
 export const isObject         = (x)    => x !== null && typeof x === "object";
-export const arraysEqual      = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+export const isPlainObject    = (x)    => isObject(x) && !Array.isArray(x);
+export const arraysEqual      = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 export const getActiveUserIds = ()     => game.users.filter(u => u.active).map(u => u.id);
 export const now              = ()     => Date.now();
+
+export function safeAvatarUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return "";
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" ? parsed.href : "";
+  } catch {
+    return "";
+  }
+}
 
 export async function requestSettingsUpdate(settingKey, settingData, options = {}) {
   const setting = game.settings.settings.get(`${MODULE_ID}.${settingKey}`);
@@ -29,7 +40,7 @@ export async function requestSettingsUpdate(settingKey, settingData, options = {
 
 export async function requestQuickSettingsUpdate(settingKey, patch, options = {}) {
   const current = getSettings(settingKey);
-  const next = typeof patch === "object"
+  const next = isPlainObject(patch)
     ? foundry.utils.mergeObject(current, patch, { inplace: false })
     : patch;
   await requestSettingsUpdate(settingKey, next, options);

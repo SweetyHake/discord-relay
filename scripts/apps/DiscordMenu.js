@@ -1,5 +1,5 @@
 import { MODULE_ID, HOOKS, TICK_MS, RELAY_STATUS_ICONS, LOG_MAX, TAB_ICONS } from "../const.js";
-import { getSettings, modLoc, requestSettingsUpdate, requestQuickSettingsUpdate, copyToClipboard, now } from "../utils.js";
+import { getSettings, modLoc, requestSettingsUpdate, requestQuickSettingsUpdate, copyToClipboard, now, safeAvatarUrl } from "../utils.js";
 import { DiscordBridge } from "../bridge/DiscordBridge.js";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
@@ -32,6 +32,8 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
     this._guideScriptCache   = undefined;
     this._guideScriptLoading = null;
     this._hookRenderLists    = null;
+    this._pasteTimer         = null;
+    this._copyResetTimer     = null;
   }
 
   async _prepareContext(_options) {
@@ -70,6 +72,14 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
 
   async close(options = {}) {
     this._stopTicker();
+    if (this._pasteTimer !== null) {
+      clearTimeout(this._pasteTimer);
+      this._pasteTimer = null;
+    }
+    if (this._copyResetTimer !== null) {
+      clearTimeout(this._copyResetTimer);
+      this._copyResetTimer = null;
+    }
     if (this._hookRenderLists) {
       Hooks.off(HOOKS.RENDER_LISTS, this._hookRenderLists);
       this._hookRenderLists = null;
@@ -111,7 +121,8 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
     const voiceIcon  = el.querySelector(".relay-status__config [data-name='voiceUrl'] i");
 
     const processVoiceUrl = async (value) => {
-      const match = value.match(/(\d{17,20})\/(\d{17,20})/);
+      if (!this.rendered || !this.element) return;
+      const match = String(value ?? "").match(/(\d{17,20})\/(\d{17,20})/);
       if (match) {
         voiceInput.value = `${match[1]}/${match[2]}`;
         voiceIcon?.classList.replace("fa-circle-xmark", "fa-circle-check");
@@ -131,12 +142,18 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
           name: null, topic: null, user_limit: null,
         });
       }
-      this._updateRelayButton(this.element);
+      if (this.rendered && this.element) this._updateRelayButton(this.element);
     };
 
     const debouncedInput = foundry.utils.debounce(e => processVoiceUrl(e.target.value), 500);
     voiceInput?.addEventListener("input", debouncedInput);
-    voiceInput?.addEventListener("paste", () => setTimeout(() => processVoiceUrl(voiceInput.value), 0));
+    voiceInput?.addEventListener("paste", () => {
+      if (this._pasteTimer !== null) clearTimeout(this._pasteTimer);
+      this._pasteTimer = setTimeout(() => {
+        this._pasteTimer = null;
+        if (this.rendered && voiceInput.isConnected) processVoiceUrl(voiceInput.value);
+      }, 0);
+    });
 
 
   }
@@ -216,9 +233,10 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
     // Avatar
     const avatarWrap = document.createElement("div");
     avatarWrap.className = "mapping-row__avatar";
-    if (profile.avatarUrl) {
+    const safeUrl = safeAvatarUrl(profile.avatarUrl);
+    if (safeUrl) {
       const img = Object.assign(document.createElement("img"), {
-        src: profile.avatarUrl, alt: "",
+        src: safeUrl, alt: "",
       });
       avatarWrap.appendChild(img);
     }
@@ -291,8 +309,9 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
     const isFresh = DiscordBridge.voiceActivityRelay.getOverlayFreshness(relayId).fresh;
 
     if (isFresh) {
-      const userIds  = getSettings("discordVoiceChatUserIds", false);
-      const profiles = getSettings("discordUserProfiles", false);
+      const rawIds   = getSettings("discordVoiceChatUserIds", false);
+      const userIds  = Array.isArray(rawIds) ? rawIds : [];
+      const profiles = getSettings("discordUserProfiles", false) ?? {};
       const frag     = document.createDocumentFragment();
       for (const userId of userIds) {
         const profile = profiles[userId];
@@ -322,9 +341,12 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
 
     const avatarWrap = document.createElement("div");
     avatarWrap.className = "user-avatar-wrapper";
-    avatarWrap.appendChild(Object.assign(document.createElement("img"), {
-      src: user.avatarUrl ?? "", alt: "",
-    }));
+    const safeUrl = safeAvatarUrl(user.avatarUrl);
+    if (safeUrl) {
+      avatarWrap.appendChild(Object.assign(document.createElement("img"), {
+        src: safeUrl, alt: "",
+      }));
+    }
     item.appendChild(avatarWrap);
 
     item.appendChild(Object.assign(document.createElement("span"), {
@@ -345,7 +367,7 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
   _fillLog(el) {
     const list = el?.querySelector(".log-container .log__list");
     if (!list) return;
-    const entries = (globalThis.DiscordBridge?.voiceChat?.getLog?.() ?? [])
+    const entries = [...(globalThis.DiscordBridge?.voiceChat?.getLog?.() ?? [])]
       .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
     list.innerHTML = "";
     const frag = document.createDocumentFragment();
@@ -383,12 +405,12 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
     }));
 
     const data      = entry.payload ?? {};
-    const avatarUrl = data.avatarUrl ?? null;
+    const avatarUrl = safeAvatarUrl(data.avatarUrl);
 
     if (avatarUrl) {
       const avatar = Object.assign(document.createElement("img"), { className: "avatar", alt: "" });
-      if (avatarUrl.includes(".gif")) {
-        avatar.src = avatarUrl.replace(".gif", ".png");
+      if (/\.gif(?=[?#]|$)/i.test(avatarUrl)) {
+        avatar.src = avatarUrl.replace(/\.gif(?=[?#]|$)/i, ".png");
         avatar.dataset.animatedUrl = avatarUrl;
       } else {
         avatar.src = avatarUrl;
@@ -429,10 +451,12 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
       if (!text) return;
       const ok = await copyToClipboard(text);
       if (ok) {
-        clearTimeout(copyBtn._resetTimer);
+        if (this._copyResetTimer !== null) clearTimeout(this._copyResetTimer);
         copyBtn.textContent = copiedLabel;
         copyBtn.classList.add("success");
-        copyBtn._resetTimer = setTimeout(() => {
+        this._copyResetTimer = setTimeout(() => {
+          this._copyResetTimer = null;
+          if (!copyBtn.isConnected) return;
           copyBtn.textContent = defaultLabel;
           copyBtn.classList.remove("success");
         }, 2000);
@@ -511,7 +535,12 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
     Hooks.callAll(HOOKS.ON_TOGGLE, isActive ? "on" : "off");
   }
 
+  static _hooksInstalled = false;
+
   static _installHooks() {
+    if (this._hooksInstalled) return;
+    this._hooksInstalled = true;
+
     Hooks.on(HOOKS.USERS_STATUS_CHANGED, () => {
       for (const app of foundry.applications.instances.values()) {
         if (app instanceof DiscordMenu) app._updateRelayButton(app.element);
@@ -532,16 +561,17 @@ export class DiscordMenu extends HandlebarsApplicationMixin(ApplicationV2) {
       }
     });
 
-    Hooks.on(HOOKS.SPEAKING_START, data => {
-      document.querySelector(
-        `.discord-voice-chat__item[data-discord-user-id="${data.user_id}"]`
-      )?.classList.add("speaking");
-    });
+    const toggleSpeaking = (data, speaking) => {
+      if (!data?.user_id) return;
+      const escId = typeof globalThis.CSS?.escape === "function"
+        ? globalThis.CSS.escape(String(data.user_id))
+        : String(data.user_id).replace(/["\\]/g, "\\$&");
+      for (const node of document.querySelectorAll(`.discord-voice-chat__item[data-discord-user-id="${escId}"]`)) {
+        node.classList.toggle("speaking", speaking);
+      }
+    };
 
-    Hooks.on(HOOKS.SPEAKING_STOP, data => {
-      document.querySelector(
-        `.discord-voice-chat__item[data-discord-user-id="${data.user_id}"]`
-      )?.classList.remove("speaking");
-    });
+    Hooks.on(HOOKS.SPEAKING_START, data => toggleSpeaking(data, true));
+    Hooks.on(HOOKS.SPEAKING_STOP, data => toggleSpeaking(data, false));
   }
 } 

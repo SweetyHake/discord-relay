@@ -1,5 +1,5 @@
 import { VOICE_CHAT_DATA_KEYS, HOOKS } from "../const.js";
-import { arraysEqual, getSettings, now, requestSettingsUpdate } from "../utils.js";
+import { arraysEqual, getSettings, isObject, now, requestSettingsUpdate } from "../utils.js";
 
 export class VoiceChat {
   constructor(voiceActivityRelay) {
@@ -52,6 +52,7 @@ export class VoiceChat {
   }
 
   async updateVoiceChatData(data, checkId = false) {
+    if (!isObject(data)) return;
     if (checkId) {
       const current = getSettings("discordVoiceChatData", false);
       if (data.guild_id !== current?.guild_id || data.channel_id !== current?.channel_id) return;
@@ -61,7 +62,7 @@ export class VoiceChat {
     const next = VOICE_CHAT_DATA_KEYS.reduce((acc, key) => ({ ...acc, [key]: data[key] ?? null }), {});
     next._fullId = (next.guild_id && next.channel_id)
       ? `${next.guild_id}/${next.channel_id}`
-      : undefined;
+      : null;
 
     let needsRender = true;
 
@@ -86,6 +87,7 @@ export class VoiceChat {
   }
 
   async updateVoiceChatUserIds(data, evt) {
+    if (!isObject(data)) return;
     const userId = data.user_id;
     if (!userId || (evt !== "VOICE_STATE_CREATE" && evt !== "VOICE_STATE_DELETE")) return;
 

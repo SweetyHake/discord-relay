@@ -39,13 +39,19 @@
         return null
     }
 
+    let foundryOrigin = null
+
     // Fallback (только если нет данных в payload). Может быть неидеальным/устаревшим.
     function safeMetaFromDom(userId) {
         try {
+            if (!/^\d{5,}$/.test(String(userId ?? ""))) {
+                return { nick: null, avatarUrl: null, mute: false, deaf: false }
+            }
             const img = document.querySelector(`img[src*="${userId}"]`)
-            const span = img?.parentElement?.querySelector("span")
-            const mute = img?.parentElement.classList.contains("mute") || img?.parentElement.classList.contains("self_mute")
-            const deaf = img?.parentElement.classList.contains("deaf") || img?.parentElement.classList.contains("self_deaf")
+            const parent = img?.parentElement
+            const span = parent?.querySelector("span")
+            const mute = Boolean(parent?.classList?.contains("mute") || parent?.classList?.contains("self_mute"))
+            const deaf = Boolean(parent?.classList?.contains("deaf") || parent?.classList?.contains("self_deaf"))
             return {
                 nick: span?.textContent?.trim() || null,
                 avatarUrl: img?.currentSrc || img?.src || null,
@@ -62,15 +68,17 @@
     }
 
     function buildAvatarUrl(user) {
-        if (!user?.id) return null
+        const uid = String(user?.id ?? "")
+        if (!/^\d+$/.test(uid)) return null
 
-        if (user.avatar) {
-            const ext = String(user.avatar).startsWith("a_") ? "gif" : "png"
-            return `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.${ext}?size=128`
+        if (user.avatar && /^[a-zA-Z0-9_]+$/.test(String(user.avatar))) {
+            const avatarStr = String(user.avatar)
+            const ext = avatarStr.startsWith("a_") ? "gif" : "png"
+            return `https://cdn.discordapp.com/avatars/${uid}/${avatarStr}.${ext}?size=128`
         }
 
         const disc = parseInt(user.discriminator, 10)
-        const idx = Number.isFinite(disc) ? (disc % 5) : 0
+        const idx = Number.isFinite(disc) ? (((disc % 5) + 5) % 5) : 0
         return `https://cdn.discordapp.com/embed/avatars/${idx}.png`
     }
 
@@ -102,7 +110,7 @@
 
     function postToFoundry(payload) {
         if (!window.opener) return
-        window.opener.postMessage(payload, "*")
+        window.opener.postMessage(payload, foundryOrigin || "*")
     }
 
     // ─────────────────────────────────────────────
@@ -183,6 +191,9 @@
         if (!msg || typeof msg !== "object") return
 
         if (msg.type === "DV_OVERLAY_HB_REQUEST") {
+            if (typeof event.origin === "string" && event.origin && event.origin !== "null") {
+                foundryOrigin = event.origin
+            }
             postToFoundry({ type: "DV_OVERLAY_HB", ts: Date.now() })
         }
     }

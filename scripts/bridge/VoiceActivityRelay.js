@@ -1,6 +1,9 @@
 import { MODULE_ID, HOOKS, READY_TTL_MS } from "../const.js";
 import { getSettings, isObject, now, requestSettingsUpdate } from "../utils.js";
 
+const STREAMKIT_ORIGIN = "https://streamkit.discord.com";
+const SNOWFLAKE_RE = /^\d{17,20}$/;
+
 export class VoiceActivityRelay {
   constructor(state) {
     this._state   = state;
@@ -36,12 +39,14 @@ export class VoiceActivityRelay {
   }
 
   openOverlay() {
-    const { guild_id, channel_id } = getSettings("discordVoiceChatData", false);
-    if (!guild_id || !channel_id) {
-      console.error("DRL: Cannot open overlay — missing guild_id or channel_id");
+    const { guild_id, channel_id } = getSettings("discordVoiceChatData", false) ?? {};
+    const guildStr = String(guild_id ?? "");
+    const channelStr = String(channel_id ?? "");
+    if (!SNOWFLAKE_RE.test(guildStr) || !SNOWFLAKE_RE.test(channelStr)) {
+      console.error("DRL: Cannot open overlay — missing or invalid guild_id or channel_id");
       return null;
     }
-    const url      = `https://streamkit.discord.com/overlay/voice/${guild_id}/${channel_id}`;
+    const url      = `${STREAMKIT_ORIGIN}/overlay/voice/${guildStr}/${channelStr}`;
     const features = getSettings("overlayPopup", false) === "window" ? "popup,width=420,height=900" : "";
     return window.open(url, "drl_streamkit_overlay", features);
   }
@@ -81,17 +86,10 @@ export class VoiceActivityRelay {
     const userId = game.user.id;
 
     if (msg.type === "DV_OVERLAY_HB") {
-      this._state.overlayLastSeenByUserId[userId] = msg.ts ?? now();
-      const nextStatus  = { ...this._state.usersStatus };
-      nextStatus[userId] = this.getOverlayFreshness(userId);
-      const changes     = this.diffStatus(this._state.usersStatus, nextStatus);
-      this._state.usersStatus = nextStatus;
-      this.emitSocket("DV_OVERLAY_HB", {
-        usersStatus:             this._state.usersStatus,
-        overlayLastSeenByUserId: this._state.overlayLastSeenByUserId,
-        changes,
-        hasChanges: Object.keys(changes).length > 0,
-      });
+      // The local handler (invokeLocal) updates state, diffs status and fires
+      // USERS_STATUS_CHANGED; do not pre-mutate state here or the diff is empty.
+      const ts = Number.isFinite(msg.ts) ? msg.ts : now();
+      this.emitSocket("DV_OVERLAY_HB", { userId, ts });
       return;
     }
 
@@ -125,7 +123,15 @@ export class VoiceActivityRelay {
     const changes = {};
     for (const [userId, nextVal] of Object.entries(next)) {
       const prevVal = prev[userId];
-      if (!prevVal) continue;
+      if (!prevVal) {
+        if (nextVal?.active) {
+          changes[userId] = {
+            prev: { active: false, fresh: false },
+            next: { active: true, fresh: !!nextVal.fresh },
+          };
+        }
+        continue;
+      }
       if (!!prevVal.active === !!nextVal.active && !!prevVal.fresh === !!nextVal.fresh) continue;
       changes[userId] = {
         prev: { active: !!prevVal.active, fresh: !!prevVal.fresh },
@@ -139,7 +145,7 @@ export class VoiceActivityRelay {
     if (invokeLocal) {
       const handler = this.socketHandlers[key];
       if (typeof handler === "function") {
-        try { handler(data); } catch (err) {
+        try { handler(data, game.user?.id); } catch (err) {
           console.warn(`DRL: local socket handler failed [${key}]:`, err);
         }
       }
@@ -148,28 +154,56 @@ export class VoiceActivityRelay {
   }
 
   _buildSocketHandlers() {
+    const resolveSender = (senderId) => {
+      if (!senderId) return null;
+      return game.users?.get?.(senderId) ?? null;
+    };
+    const isAuthorizedRelaySender = (senderId) => {
+      const sender = resolveSender(senderId);
+      if (!sender) return false;
+      return Boolean(sender.isGM || senderId === getSettings("relayUserId", false));
+    };
+
     return {
-      DV_HB_REQUEST: (payload) => {
+      DV_HB_REQUEST: (payload, senderId) => {
+        const sender = resolveSender(senderId);
+        if (!sender?.isGM || !isObject(payload?.usersStatus)) return;
         this._state.usersStatus = payload.usersStatus;
         if (payload.hasChanges) {
           Hooks.callAll(HOOKS.USERS_STATUS_CHANGED, payload.usersStatus, payload.changes);
         }
         if (this._state.usersStatus[game.user.id]?.active) {
           try {
-            this._state.overlayWindowRef?.postMessage({ type: "DV_OVERLAY_HB_REQUEST" }, "*");
+            this._state.overlayWindowRef?.postMessage({ type: "DV_OVERLAY_HB_REQUEST" }, STREAMKIT_ORIGIN);
           } catch { }
         }
       },
 
-      DV_OVERLAY_HB: (payload) => {
-        this._state.overlayLastSeenByUserId = payload.overlayLastSeenByUserId;
-        this._state.usersStatus             = payload.usersStatus;
-        if (payload.hasChanges) {
-          Hooks.callAll(HOOKS.USERS_STATUS_CHANGED, payload.usersStatus, payload.changes);
+      DV_OVERLAY_HB: (payload, senderId) => {
+        const sender = resolveSender(senderId);
+        if (!sender || !isObject(payload)) return;
+        const ts = Number.isFinite(payload.ts)
+          ? payload.ts
+          : (Number.isFinite(payload.overlayLastSeenByUserId?.[senderId])
+            ? payload.overlayLastSeenByUserId[senderId]
+            : now());
+        this._state.overlayLastSeenByUserId[senderId] = ts;
+        const prevStatus = this._state.usersStatus;
+        const nextStatus = {
+          ...prevStatus,
+          [senderId]: this.getOverlayFreshness(senderId),
+        };
+        const changes = this.diffStatus(prevStatus, nextStatus);
+        this._state.usersStatus = nextStatus;
+        if (Object.keys(changes).length > 0) {
+          Hooks.callAll(HOOKS.USERS_STATUS_CHANGED, nextStatus, changes);
         }
       },
 
-      USER_STATE_UPDATE: (payload) => {
+      USER_STATE_UPDATE: (payload, senderId) => {
+        const sender = resolveSender(senderId);
+        if (!sender || !isObject(payload) || typeof payload.userId !== "string") return;
+        if (!sender.isGM && payload.userId !== senderId) return;
         if (payload.action === "add" && !this._state.overlayLastSeenByUserId[payload.userId]) {
           this._state.overlayLastSeenByUserId[payload.userId] = 0;
           this._state.usersStatus[payload.userId]             = { active: true, fresh: false, ageMs: Infinity };
@@ -179,15 +213,16 @@ export class VoiceActivityRelay {
         }
       },
 
-      DV_VOICE_STATE: (payload) => {
+      DV_VOICE_STATE: (payload, senderId) => {
+        if (!isObject(payload) || !isAuthorizedRelaySender(senderId)) return;
         const { data: users, evt } = payload;
-        if (!users?.length) return;
+        if (!Array.isArray(users) || !users.length) return;
         const hookKey = HOOKS[evt];
         if (!hookKey) { console.error("DRL: unknown voice state event:", evt); return; }
 
         const profiles            = getSettings("discordUserProfiles", false);
         const foundryDiscordIdsMap = getSettings("foundryDiscordIdsMap", false);
-        const options             = { modifiedTime: payload.ts ?? now() };
+        const options             = { modifiedTime: Number.isFinite(payload.ts) ? payload.ts : now() };
 
         for (const user of users) {
           const profile = typeof user === "string" ? profiles[user] : profiles[user?.user_id ?? user?.userId];
@@ -211,7 +246,8 @@ export class VoiceActivityRelay {
         }
       },
 
-      DV_SPEAKING: (payload) => {
+      DV_SPEAKING: (payload, senderId) => {
+        if (!isObject(payload) || !isObject(payload.data) || !isAuthorizedRelaySender(senderId)) return;
         const hookKey = HOOKS[payload.evt];
         if (!hookKey) return;
         const foundryDiscordIdsMap = getSettings("foundryDiscordIdsMap", false);

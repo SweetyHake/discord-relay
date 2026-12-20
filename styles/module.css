@@ -116,7 +116,7 @@
   background: transparent;
   border: none;
   color: var(--color-text-secondary);
-  cursor: pointer;
+  cursor: var(--cursor-pointer, pointer);
   padding: 0.25rem;
   font-size: var(--font-size-12);
   line-height: 1;
@@ -328,7 +328,7 @@
 
 .guide-script summary {
   list-style: none;
-  cursor: pointer;
+  cursor: var(--cursor-pointer, pointer);
 }
 
 .guide-script summary::-webkit-details-marker {
